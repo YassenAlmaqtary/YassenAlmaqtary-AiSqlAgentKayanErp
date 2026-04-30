@@ -1,0 +1,39 @@
+version: '3.8'
+
+services:
+  sql-agent:
+    build: .
+    container_name: sql-agent
+    
+    # 1. لضمان تشغيل التطبيق تلقائياً عند إعادة تشغيل السيرفر أو حدوث خطأ
+    restart: always
+    
+    # 2. تحميل الإعدادات من ملف .env (تأكد من وضع كلمة السر بين " ")
+    env_file:
+      - .env
+    
+    # 3. دعم الاتصال المحلي بجهازك (اختياري، لا يضر الاتصال البعيد)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    
+    # 4. ربط المنافذ (الخارجي:الداخلي)
+    ports:
+      - "8000:8000"
+    
+    # 5. الفوليوم (Volume) لتمكين التحديث التلقائي للكود دون إعادة البناء
+    volumes:
+      - .:/app
+    
+    # 6. أمر التشغيل مع خاصية الـ Reload للتطوير والتطبيق اسمه app
+    command: uvicorn api:app --host 0.0.0.0 --port 8000 --reload
+    
+    # 7. إعدادات السجلات (Logs) لمنع امتلاء مساحة القرص في السيرفر
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # 8. إعدادات التفاعل مع الطرفية
+    stdin_open: true
+    tty: true
