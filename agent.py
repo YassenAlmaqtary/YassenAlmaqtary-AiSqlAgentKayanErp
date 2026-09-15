@@ -120,17 +120,30 @@ def build_llm(provider_override: Optional[str] = None):
         )
 
     if provider == "huggingface":
-        hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")
+        hf_token = _clean_env_value(
+            os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or ""
+        )
         if not hf_token:
             raise ValueError(
                 "HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) is required when LLM_PROVIDER=huggingface."
             )
 
-        repo_id = os.getenv("HUGGINGFACE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+        # huggingface_hub prefers HF_TOKEN; keep both in sync.
+        os.environ["HF_TOKEN"] = hf_token
+        os.environ["HUGGINGFACEHUB_API_TOKEN"] = hf_token
+
+        repo_id = _clean_env_value(
+            os.getenv("HUGGINGFACE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+        )
+        hf_provider = _clean_env_value(os.getenv("HUGGINGFACE_PROVIDER", ""))
+        if ":" in repo_id and not hf_provider:
+            repo_id, hf_provider = repo_id.rsplit(":", 1)
+        hf_provider = hf_provider.strip().lower() or "auto"
         max_new_tokens = int(os.getenv("HUGGINGFACE_MAX_NEW_TOKENS", "512"))
 
         endpoint = HuggingFaceEndpoint(
             repo_id=repo_id,
+            provider=hf_provider,
             huggingfacehub_api_token=hf_token,
             temperature=temperature,
             max_new_tokens=max_new_tokens,
