@@ -403,6 +403,13 @@ def _create_agent_executor_for_role(
         "zero-shot-react-description" if provider == "groq" else "tool-calling"
     )
     agent_type = os.getenv("AGENT_TYPE", default_agent_type).strip()
+    early_stopping_method = os.getenv("AGENT_EARLY_STOPPING_METHOD", "force").strip()
+    # tool-calling / openai-tools agents only support "force".
+    # "generate" exists only for legacy ReAct (zero-shot-react-description).
+    if agent_type in {"tool-calling", "openai-tools", "openai-functions"}:
+        early_stopping_method = "force"
+    elif early_stopping_method not in {"force", "generate"}:
+        early_stopping_method = "force"
     return create_sql_agent(
         llm=llm,
         db=db,
@@ -411,7 +418,7 @@ def _create_agent_executor_for_role(
         verbose=os.getenv("AGENT_VERBOSE", "false").lower() == "true",
         top_k=int(os.getenv("AGENT_TOP_K", "10")),
         max_iterations=int(os.getenv("AGENT_MAX_ITERATIONS", "6")),
-        early_stopping_method=os.getenv("AGENT_EARLY_STOPPING_METHOD", "force"),
+        early_stopping_method=early_stopping_method,
     )
 
 
