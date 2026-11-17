@@ -12,7 +12,6 @@ from langchain_community.utilities import SQLDatabase
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
-from langchain_ollama import ChatOllama
 
 
 def get_llm_provider() -> str:
@@ -94,67 +93,6 @@ def _connection_help_text() -> str:
     return "\n".join(lines)
 
 
-# def build_llm(provider_override: Optional[str] = None):
-#     provider = (provider_override or get_llm_provider()).strip().lower()
-#     temperature = float(os.getenv("LLM_TEMPERATURE", "0"))
-
-#     if provider == "gemini":
-#         google_api_key = os.getenv("GOOGLE_API_KEY")
-#         if not google_api_key:
-#             raise ValueError("GOOGLE_API_KEY is required when LLM_PROVIDER=gemini.")
-
-#         return ChatGoogleGenerativeAI(
-#             model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"),
-#             temperature=temperature,
-#             google_api_key=google_api_key,
-#         )
-
-#     if provider == "groq":
-#         groq_api_key = os.getenv("GROQ_API_KEY")
-#         if not groq_api_key:
-#             raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER=groq.")
-
-#         return ChatGroq(
-#             model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-#             temperature=temperature,
-#             api_key=groq_api_key,
-#         )
-
-#     if provider == "huggingface":
-#         hf_token = _clean_env_value(
-#             os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or ""
-#         )
-#         if not hf_token:
-#             raise ValueError(
-#                 "HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) is required when LLM_PROVIDER=huggingface."
-#             )
-
-#         # huggingface_hub prefers HF_TOKEN; keep both in sync.
-#         os.environ["HF_TOKEN"] = hf_token
-#         os.environ["HUGGINGFACEHUB_API_TOKEN"] = hf_token
-
-#         repo_id = _clean_env_value(
-#             os.getenv("HUGGINGFACE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-#         )
-#         hf_provider = _clean_env_value(os.getenv("HUGGINGFACE_PROVIDER", ""))
-#         if ":" in repo_id and not hf_provider:
-#             repo_id, hf_provider = repo_id.rsplit(":", 1)
-#         hf_provider = hf_provider.strip().lower() or "auto"
-#         max_new_tokens = int(os.getenv("HUGGINGFACE_MAX_NEW_TOKENS", "512"))
-
-#         endpoint = HuggingFaceEndpoint(
-#             repo_id=repo_id,
-#             provider=hf_provider,
-#             huggingfacehub_api_token=hf_token,
-#             temperature=temperature,
-#             max_new_tokens=max_new_tokens,
-#         )
-#         return ChatHuggingFace(llm=endpoint)
-
-#     raise ValueError(
-#         f"Unsupported LLM_PROVIDER={provider}. Supported providers: gemini, groq, huggingface."
-#     )
-
 def build_llm(provider_override: Optional[str] = None):
     provider = (provider_override or get_llm_provider()).strip().lower()
     temperature = float(os.getenv("LLM_TEMPERATURE", "0"))
@@ -212,14 +150,62 @@ def build_llm(provider_override: Optional[str] = None):
         )
         return ChatHuggingFace(llm=endpoint)
 
+    raise ValueError(
+        f"Unsupported LLM_PROVIDER={provider}. Supported providers: gemini, groq, huggingface."
+    )
+
+
+
+    if provider == "groq":
+        groq_api_key = os.getenv("GROQ_API_KEY")
+        if not groq_api_key:
+            raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER=groq.")
+
+        return ChatGroq(
+            model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            temperature=temperature,
+            api_key=groq_api_key,
+        )
+
+    if provider == "huggingface":
+        hf_token = _clean_env_value(
+            os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN") or ""
+        )
+        if not hf_token:
+            raise ValueError(
+                "HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) is required when LLM_PROVIDER=huggingface."
+            )
+
+        # huggingface_hub prefers HF_TOKEN; keep both in sync.
+        os.environ["HF_TOKEN"] = hf_token
+        os.environ["HUGGINGFACEHUB_API_TOKEN"] = hf_token
+
+        repo_id = _clean_env_value(
+            os.getenv("HUGGINGFACE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+        )
+        hf_provider = _clean_env_value(os.getenv("HUGGINGFACE_PROVIDER", ""))
+        if ":" in repo_id and not hf_provider:
+            repo_id, hf_provider = repo_id.rsplit(":", 1)
+        hf_provider = hf_provider.strip().lower() or "auto"
+        max_new_tokens = int(os.getenv("HUGGINGFACE_MAX_NEW_TOKENS", "512"))
+
+        endpoint = HuggingFaceEndpoint(
+            repo_id=repo_id,
+            provider=hf_provider,
+            huggingfacehub_api_token=hf_token,
+            temperature=temperature,
+            max_new_tokens=max_new_tokens,
+        )
+        return ChatHuggingFace(llm=endpoint)
+
     if provider == "ollama":
         ollama_base_url = _clean_env_value(
             os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
         )
         ollama_model = _clean_env_value(
-            os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
+            os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
         )
-        num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
+        num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
 
         return ChatOllama(
             model=ollama_model,

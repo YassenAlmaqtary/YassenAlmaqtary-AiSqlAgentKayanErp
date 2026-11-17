@@ -1,19 +1,7 @@
 version: '3.8'
 
 services:
-  ollama:
-      image: ollama/ollama:latest
-      container_name: ollama
-      restart: always
-      volumes:
-        - ollama_data:/root/.ollama
-      logging:
-        driver: "json-file"
-        options:
-          max-size: "10m" # هنا يمكنك تحديد حجم الملف الأقصى للسجلات قبل تدويرها
-          max-file: "3" # هنا يمكنك تحديد عدد الملفات التي تريد الاحتفاظ بها في السجلات 
-      networks:
-        - agent_network
+ 
   sql-agent:
     build: .
     container_name: sql-agent
@@ -56,10 +44,4 @@ services:
     stdin_open: true
     tty: true
 
-volumes:
-  ollama_data:
-
-networks:
-  agent_network:
-    driver: bridge
 
