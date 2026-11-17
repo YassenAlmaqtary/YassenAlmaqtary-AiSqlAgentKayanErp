@@ -13,11 +13,6 @@ services:
     env_file:
       - .env
     
-     #3. تمرير رابط Ollama الداخلي للتطبيق تلقائياً
-    environment:
-      - OLLAMA_BASE_URL=http://ollama:11434
-
-
     # 4. دعم الاتصال المحلي بجهازك (اختياري، لا يضر الاتصال البعيد)
     extra_hosts:
       - "host.docker.internal:host-gateway"
