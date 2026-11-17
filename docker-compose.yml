@@ -1,6 +1,19 @@
 version: '3.8'
 
 services:
+  ollama:
+      image: ollama/ollama:latest
+      container_name: ollama
+      restart: always
+      volumes:
+        - ollama_data:/root/.ollama
+      logging:
+        driver: "json-file"
+        options:
+          max-size: "10m" # هنا يمكنك تحديد حجم الملف الأقصى للسجلات قبل تدويرها
+          max-file: "3" # هنا يمكنك تحديد عدد الملفات التي تريد الاحتفاظ بها في السجلات 
+      networks:
+        - agent_network
   sql-agent:
     build: .
     container_name: sql-agent
@@ -12,28 +25,41 @@ services:
     env_file:
       - .env
     
-    # 3. دعم الاتصال المحلي بجهازك (اختياري، لا يضر الاتصال البعيد)
+     #3. تمرير رابط Ollama الداخلي للتطبيق تلقائياً
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+
+
+    # 4. دعم الاتصال المحلي بجهازك (اختياري، لا يضر الاتصال البعيد)
     extra_hosts:
       - "host.docker.internal:host-gateway"
     
-    # 4. ربط المنافذ (الخارجي:الداخلي)
+    # 5. ربط المنافذ (الخارجي:الداخلي)
     ports:
       - "8050:8000"
     
-    # 5. الفوليوم (Volume) لتمكين التحديث التلقائي للكود دون إعادة البناء
+    # 6. الفوليوم (Volume) لتمكين التحديث التلقائي للكود دون إعادة البناء
     volumes:
       - .:/app
     
-    # 6. أمر التشغيل مع خاصية الـ Reload للتطوير والتطبيق اسمه app
+    # 7. أمر التشغيل مع خاصية الـ Reload للتطوير والتطبيق اسمه app
     command: uvicorn api:app --host 0.0.0.0 --port 8000 --reload
     
-    # 7. إعدادات السجلات (Logs) لمنع امتلاء مساحة القرص في السيرفر
+    # 8. إعدادات السجلات (Logs) لمنع امتلاء مساحة القرص في السيرفر
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
 
-    # 8. إعدادات التفاعل مع الطرفية
+    # 9. إعدادات التفاعل مع الطرفية
     stdin_open: true
     tty: true
+
+volumes:
+  ollama_data:
+
+networks:
+  agent_network:
+    driver: bridge
+

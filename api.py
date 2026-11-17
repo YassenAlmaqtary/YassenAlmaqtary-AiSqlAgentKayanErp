@@ -18,17 +18,8 @@ from sqlalchemy.exc import OperationalError
 load_dotenv()
 
 
-class AskRequest(BaseModel):
-    query: str
-
-
 class AskResponse(BaseModel):
     output: str
-
-
-class StreamAskResponse(BaseModel):
-    chunk: str
-    done: bool
 
 
 app = FastAPI(title="SQL Agent API")
@@ -97,7 +88,7 @@ def _get_agent_imported():
 
 
 def _get_agent_executor_or_503(role: str):
-    get_agent_executor_for_role, _unused, connection_help_text = _get_agent_imported()
+    get_agent_executor_for_role, _, connection_help_text = _get_agent_imported()
     try:
         return get_agent_executor_for_role(role)
     except OperationalError as exc:
@@ -218,7 +209,7 @@ def _normalize_output_text(raw: Any) -> str:
 
 
 async def _invoke_with_provider(role: str, provider: str, query: str) -> str:
-    _unused, get_with_provider, _unused_help = _get_agent_imported()
+    _, get_with_provider, _ = _get_agent_imported()
     fallback_executor = await run_in_threadpool(get_with_provider, role, provider)
     result = await run_in_threadpool(fallback_executor.invoke, {"input": query})
     return _normalize_output_text(result.get("output", result))
