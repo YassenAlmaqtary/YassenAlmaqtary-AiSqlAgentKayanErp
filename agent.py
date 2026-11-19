@@ -12,6 +12,10 @@ from langchain_community.utilities import SQLDatabase
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError
+from sqlglot.optimizer.scope import traverse_scope
 
 
 def get_llm_provider() -> str:
@@ -29,13 +33,21 @@ def _clean_env_value(value: str) -> str:
 
 
 def _mssql_pyodbc_uri_from_server_odbc(server_value: str) -> str:
-    user = _clean_env_value(os.getenv("SQLSERVER_USER", "sa"))
+    user = _clean_env_value(os.getenv("SQLSERVER_USER", ""))
     password = _clean_env_value(os.getenv("SQLSERVER_PASSWORD", ""))
-    database = _clean_env_value(os.getenv("SQLSERVER_DATABASE", "master"))
+    database = _clean_env_value(os.getenv("SQLSERVER_DATABASE", ""))
     driver = _clean_env_value(os.getenv("SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server"))
     encrypt = _clean_env_value(os.getenv("SQLSERVER_ENCRYPT", "yes"))
-    trust_cert = _clean_env_value(os.getenv("SQLSERVER_TRUST_SERVER_CERTIFICATE", "yes"))
+    trust_cert = _clean_env_value(os.getenv("SQLSERVER_TRUST_SERVER_CERTIFICATE", "no"))
     login_timeout = _clean_env_value(os.getenv("SQLSERVER_ODBC_LOGIN_TIMEOUT", "30"))
+
+    if not user:
+        raise ValueError("SQLSERVER_USER must identify a dedicated read-only SQL login.")
+    if not password:
+        raise ValueError("SQLSERVER_PASSWORD is required.")
+    if not database:
+        raise ValueError("SQLSERVER_DATABASE must name the ERP database.")
+
     odbc_connect = (
         f"DRIVER={{{driver}}};"
         f"SERVER={server_value};"
@@ -245,109 +257,198 @@ SYSTEM_PROMPT = """
 
 
 class ReadOnlySQLDatabase(SQLDatabase):
-    """SQLDatabase that blocks non-read operations."""
+    """SQLDatabase with parsed, schema-qualified read-query restrictions."""
 
-    # هذا الجزء يحتوي على نمطين (regular expressions) يُستخدمان لضمان أن جميع أوامر SQL التي ينفذها هذا الكلاس هي فقط أوامر قراءة (select أو with)، ويمنع تنفيذ أي أوامر تعديل أو إدارية على قاعدة البيانات.
-    # النمط الأول _FORBIDDEN_PATTERN يُطابق كلمات SQL التي تمثل أوامر خطيرة مثل insert, update, delete, drop وغيرها، وذلك لمنع تنفيذها.
-    _FORBIDDEN_PATTERN = re.compile(
-        r"\b("
-        r"insert|update|delete|drop|truncate|alter|create|merge|grant|revoke|"
-        r"execute|exec|call|upsert|replace|attach|detach|vacuum|reindex|"
-        r"backup|restore|dbcc|set\s+identity_insert"
-        r")\b",
-        re.IGNORECASE,
+    _READ_QUERY_TYPES = (exp.Select, exp.Union, exp.Intersect, exp.Except)
+    _MUTATING_NODE_TYPES = (
+        exp.Insert,
+        exp.Update,
+        exp.Delete,
+        exp.Merge,
+        exp.Create,
+        exp.Drop,
+        exp.Alter,
+        exp.Into,
+        exp.NextValueFor,
     )
-    # النمط الثاني _ALLOWED_START_PATTERN يُطابق أوامر SQL التي تبدأ بكلمات select أو with، ويسمح فقط بتنفيذ هذه الأوامر.
-    _ALLOWED_START_PATTERN = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
-
-    # Extract table-like tokens from FROM/JOIN clauses (heuristic regex).
-    _FROM_JOIN_TABLE_PATTERN = re.compile(r"(?i)\b(?:from|join)\s+([^\s\(\);]+)")
 
     def __init__(
         self,
         *args: Any,
         allowed_tables: Optional[Set[str]] = None,
+        tenant_id: Optional[int] = None,
+        tenant_columns: Optional[dict[str, str]] = None,
         **kwargs: Any,
     ):
-        # allowed_tables contains base table names (without schema).
-        self._allowed_tables = (
-            {self._normalize_table_name(t).lower() for t in allowed_tables if t}
+        normalized_tables = (
+            {self._normalize_table_name(table) for table in allowed_tables if table}
             if allowed_tables is not None
             else None
         )
+        if normalized_tables and any("." not in table for table in normalized_tables):
+            raise ValueError("Allowed SQL tables must include their schema.")
+        self._allowed_tables = normalized_tables
+        self._tenant_id = tenant_id
+        self._tenant_columns = {
+            self._normalize_table_name(table): column
+            for table, column in (tenant_columns or {}).items()
+        }
         super().__init__(*args, **kwargs)
 
     @staticmethod
     def _normalize_table_name(name: str) -> str:
-        # Normalize tokens like: [dbo].[Customers] -> Customers
         token = (name or "").strip()
-        token = token.rstrip(",").lstrip("(")
         token = token.replace("[", "").replace("]", "")
-        token = token.strip('`"\'')
-        if "." in token:
-            token = token.split(".")[-1]
-        return token.strip()
-
-    def _assert_allowed_tables(self, command: str) -> None:
-        # If allowlist is not configured, we skip this check.
-        if self._allowed_tables is None:
-            return
-
-        sql = (command or "").strip()
-        if not sql:
-            return
-
-        found: Set[str] = set()
-        for raw_token in self._FROM_JOIN_TABLE_PATTERN.findall(sql):
-            normalized = self._normalize_table_name(raw_token)
-            if not normalized:
-                continue
-            if normalized.lower() in {"select", "with"}:
-                continue
-            found.add(normalized.lower())
-
-        # If no table-like token was found, let SQLDatabase handle the query.
-        if not found:
-            return
-
-        forbidden = sorted([t for t in found if t not in self._allowed_tables])
-        if forbidden:
-            raise ValueError(
-                f"Forbidden table(s) for this role: {', '.join(forbidden)}"
-            )
+        return ".".join(part.strip('`"\'').lower() for part in token.split("."))
 
     @classmethod
-    # هذه الدالة التي تتحقق من أن الأمر المدخل هو أمر قراءة فقط.
-    def _assert_read_only(cls, command: str) -> None:
-        sql = (command or "").strip() # هذا الجزء يقوم بإزالة المسافات الفارغة من الأمر المدخل وإعادة الأمر المعالج.
+    def _parse_read_only_query(cls, command: str) -> exp.Expression:
+        sql = (command or "").strip()
         if not sql:
             raise ValueError("Empty SQL command is not allowed.")
 
-        # هذا الجزء يتحقق من أن الأمر المدخل لا يحتوي على أي أوامر تعديل أو إدارية على قاعدة البيانات.
-        if ";" in sql[:-1]:
-            raise ValueError("Only a single read-only statement is allowed.")
-        # هذا الجزء يتحقق من أن الأمر المدخل لا يحتوي على أي أوامر تعديل أو إدارية على قاعدة البيانات.
-        if cls._FORBIDDEN_PATTERN.search(sql):
-            raise ValueError("Blocked: write or administrative SQL command detected.")
+        try:
+            statements = sqlglot.parse(
+                sql,
+                read="tsql",
+                error_level=sqlglot.ErrorLevel.RAISE,
+            )
+        except ParseError as exc:
+            raise ValueError("SQL could not be parsed safely.") from exc
 
-        # هذا الجزء يتحقق من أن الأمر المدخل لا يحتوي على أي أوامر تعديل أو إدارية على قاعدة البيانات.
-        if not cls._ALLOWED_START_PATTERN.match(sql):
-            raise ValueError("Only read-only SELECT/WITH queries are allowed.")
-   
-    # هذه الدالة التي تتحقق من أن الأمر المدخل هو أمر قراءة فقط.
-    def run(self, command, fetch="all", include_columns=False, **kwargs):
-        self._assert_read_only(command)
-        self._assert_allowed_tables(command)
+        if len(statements) != 1 or statements[0] is None:
+            raise ValueError("Exactly one SQL statement is allowed.")
+
+        query = statements[0]
+        if not isinstance(query, cls._READ_QUERY_TYPES):
+            raise ValueError("Only read-only SELECT queries are allowed.")
+        if any(query.find(node_type) for node_type in cls._MUTATING_NODE_TYPES):
+            raise ValueError("Write or sequence-changing SQL is not allowed.")
+        if any(isinstance(function, exp.Anonymous) for function in query.find_all(exp.Func)):
+            raise ValueError("Unrecognized SQL functions are not allowed.")
+        external_sources = {"openjson", "openxml", "openrowset", "openquery"}
+        if any(type(node).__name__.lower() in external_sources for node in query.walk()):
+            raise ValueError("External or table-valued SQL sources are not allowed.")
+        if query.find(exp.Placeholder) or query.find(exp.Parameter):
+            raise ValueError("SQL parameters are reserved for tenant enforcement.")
+        return query
+
+    @classmethod
+    def _assert_read_only(cls, command: str) -> None:
+        cls._parse_read_only_query(command)
+
+    def _assert_allowed_tables(
+        self,
+        command: str,
+        query: Optional[exp.Expression] = None,
+    ) -> None:
+        if not self._allowed_tables:
+            raise ValueError("A non-empty role table allowlist is required.")
+
+        parsed_query = query or self._parse_read_only_query(command)
+        cte_names = {
+            self._normalize_table_name(cte.alias_or_name)
+            for cte in parsed_query.find_all(exp.CTE)
+        }
+        forbidden: Set[str] = set()
+
+        for table in parsed_query.find_all(exp.Table):
+            table_name = self._normalize_table_name(
+                ".".join(
+                    part for part in (table.catalog, table.db, table.name) if part
+                )
+            )
+            if not table_name:
+                raise ValueError("SQL table references must be explicit.")
+            if not table.catalog and not table.db and table_name in cte_names:
+                continue
+            if table_name not in self._allowed_tables:
+                forbidden.add(table_name)
+
+        if forbidden:
+            raise ValueError("Query references tables outside the role allowlist.")
+
+    def _validate_query(self, command: str) -> exp.Expression:
+        query = self._parse_read_only_query(command)
+        self._assert_allowed_tables(command, query)
+        return query
+
+    def _apply_tenant_filters(
+        self,
+        query: exp.Expression,
+    ) -> tuple[str, dict[str, int]]:
+        if not isinstance(self._tenant_id, int) or self._tenant_id <= 0:
+            raise ValueError("A valid company context is required.")
+
+        tenant_parameters: dict[str, int] = {}
+        for scope in traverse_scope(query):
+            select = scope.expression
+            if not isinstance(select, exp.Select):
+                continue
+
+            for alias, source in scope.sources.items():
+                if not isinstance(source, exp.Table):
+                    continue
+                table_name = self._normalize_table_name(
+                    ".".join(
+                        part
+                        for part in (source.catalog, source.db, source.name)
+                        if part
+                    )
+                )
+                tenant_column = self._tenant_columns.get(table_name)
+                if not tenant_column:
+                    raise ValueError(
+                        "A company filter is not configured for an allowed SQL object."
+                    )
+                predicate = exp.EQ(
+                    this=exp.Column(
+                        this=exp.to_identifier(tenant_column),
+                        table=exp.to_identifier(alias),
+                    ),
+                    expression=exp.Placeholder(this="__agent_company_id"),
+                )
+                select.where(predicate, append=True, copy=False)
+                tenant_parameters["__agent_company_id"] = self._tenant_id
+
+        return query.sql(dialect="tsql"), tenant_parameters
+
+    def run(
+        self,
+        command,
+        fetch="all",
+        include_columns=False,
+        **kwargs,
+    ):
+        query = self._validate_query(command)
+        command, tenant_parameters = self._apply_tenant_filters(query)
+        parameters = dict(kwargs.pop("parameters", None) or {})
+        if "__agent_company_id" in parameters:
+            raise ValueError("SQL parameters are reserved for tenant enforcement.")
+        parameters.update(tenant_parameters)
+        if parameters:
+            kwargs["parameters"] = parameters
         return super().run(
             command, fetch=fetch, include_columns=include_columns, **kwargs
         )
 
-    # هذه الدالة التي تتحقق من أن الأمر المدخل هو أمر قراءة فقط.
-    def run_no_throw(self, command, fetch="all", include_columns=False, **kwargs):
+    def run_no_throw(
+        self,
+        command,
+        fetch="all",
+        include_columns=False,
+        **kwargs,
+    ):
         try:
-            self._assert_read_only(command)
-            self._assert_allowed_tables(command)
-        except Exception as exc:
+            query = self._validate_query(command)
+            command, tenant_parameters = self._apply_tenant_filters(query)
+            parameters = dict(kwargs.pop("parameters", None) or {})
+            if "__agent_company_id" in parameters:
+                raise ValueError("SQL parameters are reserved for tenant enforcement.")
+            parameters.update(tenant_parameters)
+            if parameters:
+                kwargs["parameters"] = parameters
+        except ValueError as exc:
             return f"Error: {exc}"
         return super().run_no_throw(
             command, fetch=fetch, include_columns=include_columns, **kwargs
@@ -358,8 +459,8 @@ class ReadOnlySQLDatabase(SQLDatabase):
 def _load_role_table_allowlist() -> dict[str, Set[str]]:
     """
     ROLE_TABLE_ALLOWLIST_JSON format:
-      {"admin":["Customers","Invoices"], "user":["Invoices"]}
-    Table names should be base names (no schema).
+      {"finance":["dbo.SalesView"], "inventory":["dbo.StockView"]}
+    Every entry must include its schema.
     """
 
     raw = os.getenv("ROLE_TABLE_ALLOWLIST_JSON", "").strip()
@@ -390,28 +491,86 @@ def _load_role_table_allowlist() -> dict[str, Set[str]]:
         normalized_tables: Set[str] = set()
         for t in tables:
             if isinstance(t, str) and t.strip():
-                normalized_tables.add(
-                    ReadOnlySQLDatabase._normalize_table_name(t).lower()
-                )
+                normalized = ReadOnlySQLDatabase._normalize_table_name(t)
+                if "." not in normalized:
+                    raise ValueError(
+                        "ROLE_TABLE_ALLOWLIST_JSON table names must include a schema."
+                    )
+                normalized_tables.add(t.strip())
         result[role] = normalized_tables
 
     return result
 
 
-def get_allowed_tables_for_role(role: str) -> Optional[Set[str]]:
+def get_allowed_tables_for_role(role: str) -> Set[str]:
     mapping = _load_role_table_allowlist()
     if not mapping:
-        return None  # allow everything (no allowlist configured)
+        raise ValueError("ROLE_TABLE_ALLOWLIST_JSON must configure role table access.")
 
     role_norm = (role or "").strip()
-    default_role = os.getenv("DEFAULT_ROLE", "default").strip()
-    if role_norm not in mapping:
-        role_norm = default_role
+    allowed_tables = mapping.get(role_norm)
+    if not allowed_tables:
+        raise ValueError(f"No allowed SQL tables are configured for role '{role_norm}'.")
+    return allowed_tables
 
-    return mapping.get(role_norm, set())
+
+@lru_cache(maxsize=1)
+def _load_tenant_table_columns() -> dict[str, str]:
+    """
+    TENANT_TABLE_COLUMNS_JSON format:
+      {"dbo.SalesView":"CompanyID"}
+    """
+    raw = os.getenv("TENANT_TABLE_COLUMNS_JSON", "").strip()
+    if not raw:
+        return {}
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("TENANT_TABLE_COLUMNS_JSON must be valid JSON.") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("TENANT_TABLE_COLUMNS_JSON must map SQL objects to columns.")
+
+    result: dict[str, str] = {}
+    for table, column in parsed.items():
+        normalized_table = ReadOnlySQLDatabase._normalize_table_name(table)
+        if "." not in normalized_table:
+            raise ValueError(
+                "TENANT_TABLE_COLUMNS_JSON object names must include their schema."
+            )
+        if not isinstance(column, str) or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*",
+            column,
+        ):
+            raise ValueError("Tenant column names must be simple SQL identifiers.")
+        result[normalized_table] = column
+
+    return result
 
 
-def _build_sql_database(db_uri: str, allowed_tables: Optional[Set[str]]) -> ReadOnlySQLDatabase:
+def _get_tenant_columns_for_tables(allowed_tables: Set[str]) -> dict[str, str]:
+    configured_columns = _load_tenant_table_columns()
+    tenant_columns: dict[str, str] = {}
+    for table in allowed_tables:
+        normalized_table = ReadOnlySQLDatabase._normalize_table_name(table)
+        column = configured_columns.get(normalized_table)
+        if not column:
+            raise ValueError(
+                "Every allowed SQL object must have a configured tenant column."
+            )
+        tenant_columns[table] = column
+    return tenant_columns
+
+
+def _build_sql_database(
+    db_uri: str,
+    allowed_tables: Optional[Set[str]],
+    tenant_id: int,
+) -> ReadOnlySQLDatabase:
+    if not allowed_tables:
+        raise ValueError("A non-empty role table allowlist is required.")
+
     sample_rows = int(os.getenv("SQL_TABLE_INFO_SAMPLE_ROWS", "0"))
     max_string_length = int(os.getenv("SQL_MAX_STRING_LENGTH", "120"))
     lazy_reflection = os.getenv("SQL_LAZY_TABLE_REFLECTION", "true").lower() == "true"
@@ -420,34 +579,30 @@ def _build_sql_database(db_uri: str, allowed_tables: Optional[Set[str]]) -> Read
         "sample_rows_in_table_info": max(0, sample_rows),
         "max_string_length": max(20, max_string_length),
         "lazy_table_reflection": lazy_reflection,
+        "view_support": True,
     }
 
-    if allowed_tables is None:
-        return ReadOnlySQLDatabase.from_uri(db_uri, **db_kwargs)
-
-    # Use include_tables when possible, but always enforce at runtime too.
-    try:
-        return ReadOnlySQLDatabase.from_uri(
-            db_uri,
-            include_tables=sorted(allowed_tables),
-            allowed_tables=allowed_tables,
-            **db_kwargs,
-        )
-    except Exception:
-        return ReadOnlySQLDatabase.from_uri(
-            db_uri,
-            allowed_tables=allowed_tables,
-            **db_kwargs,
-        )
+    include_tables = sorted(
+        table.rsplit(".", 1)[-1].strip('[]`"\'') for table in allowed_tables
+    )
+    return ReadOnlySQLDatabase.from_uri(
+        db_uri,
+        include_tables=include_tables,
+        allowed_tables=allowed_tables,
+        tenant_id=tenant_id,
+        tenant_columns=_get_tenant_columns_for_tables(allowed_tables),
+        **db_kwargs,
+    )
 
 
 def _create_agent_executor_for_role(
     role: str,
+    tenant_id: int,
     provider_override: Optional[str] = None,
 ):
     db_uri = os.getenv("SQLSERVER_URI", "").strip() or build_db_uri()
     allowed_tables = get_allowed_tables_for_role(role)
-    db = _build_sql_database(db_uri, allowed_tables)
+    db = _build_sql_database(db_uri, allowed_tables, tenant_id)
 
     provider = (provider_override or get_llm_provider()).strip().lower()
     llm = get_cached_llm(provider)
@@ -475,19 +630,34 @@ def _create_agent_executor_for_role(
 
 
 @lru_cache(maxsize=32)
-def get_agent_executor_for_role(role: str):
-    return _create_agent_executor_for_role(role=role, provider_override=None)
+def get_agent_executor_for_role(role: str, tenant_id: int):
+    return _create_agent_executor_for_role(
+        role=role,
+        tenant_id=tenant_id,
+        provider_override=None,
+    )
 
 
-def get_agent_executor_for_role_with_provider(role: str, provider: str):
-    return _create_agent_executor_for_role(role=role, provider_override=provider)
+def get_agent_executor_for_role_with_provider(
+    role: str,
+    tenant_id: int,
+    provider: str,
+):
+    return _create_agent_executor_for_role(
+        role=role,
+        tenant_id=tenant_id,
+        provider_override=provider,
+    )
 
 
 def main() -> None:
     load_dotenv()
     role = os.getenv("DEFAULT_ROLE", "default")
+    tenant_id = int(os.getenv("DEFAULT_TENANT_ID", "0"))
+    if tenant_id <= 0:
+        raise SystemExit("DEFAULT_TENANT_ID must be configured for CLI access.")
     try:
-        agent_executor = get_agent_executor_for_role(role)
+        agent_executor = get_agent_executor_for_role(role, tenant_id)
     except OperationalError as exc:
         print(_connection_help_text())
         raise SystemExit(f"\nConnection error details: {exc}") from exc

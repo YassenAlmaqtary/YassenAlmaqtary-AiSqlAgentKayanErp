@@ -24,7 +24,7 @@
       "response": []
     },
     {
-      "name": "Ask (No Auth)",
+      "name": "Ask (Without JWT - Local Development Only)",
       "request": {
         "method": "POST",
         "header": [
@@ -38,12 +38,12 @@
           "raw": "{\n  \"query\": \"{{query}}\"\n}"
         },
         "url": {
-          "raw": "{{baseUrl}}/ask",
+          "raw": "{{baseUrl}}/ask_without_jwt",
           "host": [
             "{{baseUrl}}"
           ],
           "path": [
-            "ask"
+            "ask_without_jwt"
           ]
         }
       },
@@ -83,7 +83,7 @@
   "variable": [
     {
       "key": "baseUrl",
-      "value": "http://localhost:8000",
+      "value": "http://localhost:8050",
       "type": "string"
     },
     {
