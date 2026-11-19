@@ -21,12 +21,12 @@ services:
     ports:
       - "8050:8000"
     
-    # 6. الفوليوم (Volume) لتمكين التحديث التلقائي للكود دون إعادة البناء
+    # Bind-mounted source; restart the container after code changes.
     volumes:
       - .:/app
     
-    # 7. أمر التشغيل مع خاصية الـ Reload للتطوير والتطبيق اسمه app
-    command: uvicorn api:app --host 0.0.0.0 --port 8000 --reload
+    # Each worker has its own MAX_CONCURRENT_AGENT_REQUESTS limit.
+    command: uvicorn api:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}
     
     # 8. إعدادات السجلات (Logs) لمنع امتلاء مساحة القرص في السيرفر
     logging:

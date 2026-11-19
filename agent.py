@@ -149,7 +149,7 @@ def build_llm(provider_override: Optional[str] = None):
             max_new_tokens=max_new_tokens,
         )
         return ChatHuggingFace(llm=endpoint)
-
+    
     raise ValueError(
         f"Unsupported LLM_PROVIDER={provider}. Supported providers: gemini, groq, huggingface."
     )

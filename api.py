@@ -1,21 +1,31 @@
+import asyncio
+import json
 import os
 import re
-import json
+from contextlib import asynccontextmanager
 from functools import lru_cache
-from typing import Any, AsyncIterator, Iterator, Optional
+from typing import Any, AsyncIterator, Callable, Iterator, Optional
 
 import jwt
 from dotenv import load_dotenv
-from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
+from starlette.background import BackgroundTask
 
 
 load_dotenv()
+
+_MAX_CONCURRENT_AGENT_REQUESTS = int(
+    os.getenv("MAX_CONCURRENT_AGENT_REQUESTS", "10")
+)
+if _MAX_CONCURRENT_AGENT_REQUESTS < 1:
+    raise ValueError("MAX_CONCURRENT_AGENT_REQUESTS must be at least 1.")
+_agent_request_slots = asyncio.Semaphore(_MAX_CONCURRENT_AGENT_REQUESTS)
 
 
 class AskResponse(BaseModel):
@@ -98,6 +108,35 @@ def _get_agent_executor_or_503(role: str):
         ) from exc
 
 
+async def _reserve_agent_request_slot() -> Callable[[], None]:
+    if _agent_request_slots.locked():
+        raise HTTPException(
+            status_code=503,
+            detail="The agent is busy. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
+
+    await _agent_request_slots.acquire()
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            _agent_request_slots.release()
+
+    return release
+
+
+@asynccontextmanager
+async def _agent_request_slot() -> AsyncIterator[None]:
+    release = await _reserve_agent_request_slot()
+    try:
+        yield
+    finally:
+        release()
+
+
 def _jwt_signing_key(algorithm: str, fallback_secret: str) -> str:
     if algorithm.upper().startswith(("RS", "ES")):
         pub_key = os.getenv("JWT_PUBLIC_KEY", "").strip()
@@ -176,7 +215,10 @@ def _extract_text_from_chunk(chunk_obj: Any) -> str:
 
 
 def _read_chunk_size(request: Request) -> int:
-    raw_value = request.query_params.get("chunk_size", os.getenv("DEFAULT_CHUNK_SIZE", "200"))
+    raw_value = request.query_params.get(
+        "chunk_size",
+        os.getenv("DEFAULT_CHUNK_SIZE", "200"),
+    )
     try:
         chunk_size = int(raw_value)
     except ValueError:
@@ -215,14 +257,17 @@ async def _invoke_with_provider(role: str, provider: str, query: str) -> str:
     return _normalize_output_text(result.get("output", result))
 
 
-async def _invoke_agent(agent_executor, query: str, role: str) -> str:
+async def _invoke_agent_executor(agent_executor, query: str, role: str) -> str:
     # Run blocking LangChain call in threadpool for better API responsiveness.
     try:
         result = await run_in_threadpool(agent_executor.invoke, {"input": query})
     except Exception as exc:
         message = str(exc)
         if "Request too large for model" in message or "rate_limit_exceeded" in message:
-            fallback_provider = os.getenv("PROMPT_TOO_LARGE_FALLBACK_PROVIDER", "gemini").strip().lower()
+            fallback_provider = os.getenv(
+                "PROMPT_TOO_LARGE_FALLBACK_PROVIDER",
+                "gemini",
+            ).strip().lower()
             current_provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
             can_fallback = (
                 fallback_provider != current_provider
@@ -254,7 +299,17 @@ async def _invoke_agent(agent_executor, query: str, role: str) -> str:
     return _normalize_output_text(result.get("output", result))
 
 
-async def _build_live_sse_stream(agent_executor, query: str) -> AsyncIterator[str]:
+async def _invoke_role_agent(role: str, query: str) -> str:
+    async with _agent_request_slot():
+        agent_executor = _get_agent_executor_or_503(role)
+        return await _invoke_agent_executor(agent_executor, query, role=role)
+
+
+async def _build_live_sse_stream(
+    agent_executor,
+    query: str,
+    role: str,
+) -> AsyncIterator[str]:
     sent_any_chunk = False
     try:
         async for evt in agent_executor.astream_events({"input": query}, version="v1"):
@@ -277,13 +332,45 @@ async def _build_live_sse_stream(agent_executor, query: str) -> AsyncIterator[st
 
         if not sent_any_chunk:
             # Fallback for providers that do not emit token-level stream events.
-            output = await _invoke_agent(agent_executor, query, role="default")
+            output = await _invoke_agent_executor(agent_executor, query, role=role)
             if output:
                 yield _sse_event("chunk", {"chunk": output, "done": False})
 
         yield _sse_event("done", {"chunk": "", "done": True})
     except Exception as exc:
         yield _sse_event("error", {"error": str(exc), "done": True})
+
+
+async def _stream_with_agent_slot(
+    agent_executor,
+    query: str,
+    role: str,
+    release: Callable[[], None],
+) -> AsyncIterator[str]:
+    try:
+        async for event in _build_live_sse_stream(agent_executor, query, role):
+            yield event
+    finally:
+        release()
+
+
+async def _create_live_sse_response(role: str, query: str) -> StreamingResponse:
+    release = await _reserve_agent_request_slot()
+    try:
+        agent_executor = _get_agent_executor_or_503(role)
+        return StreamingResponse(
+            _stream_with_agent_slot(agent_executor, query, role, release),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+            background=BackgroundTask(release),
+        )
+    except Exception:
+        release()
+        raise
 
 
 async def _extract_query(request: Request) -> str:
@@ -314,8 +401,12 @@ async def _extract_query(request: Request) -> str:
         )
 
     # Fallback for non-JSON or loosely formatted object-like text.
-    m = re.search(r"""['"]?(query|question)['"]?\s*:\s*['"](.+?)['"]""", raw_text, re.S)
-    if m and m.group(2).strip():
+    m = re.search(
+        r"""['"]?(query|question)['"]?\s*:\s*['"](.+?)['"]""",
+        raw_text,
+        re.S,
+    )
+    if m and m.group(2).strip():#
         return m.group(2).strip()
 
     return raw_text
@@ -332,6 +423,41 @@ def _enforce_arabic_query(query: str) -> str:
     return f"{base}\n\n{suffix}"
 
 
+async def _get_request_query(request: Request) -> str:
+    return _enforce_arabic_query(await _extract_query(request))
+
+
+async def _get_authenticated_role(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> str:
+    if not creds or not creds.credentials:
+        raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <token>")
+    return _extract_role(_decode_jwt(creds.credentials))
+
+
+async def _answer_request(request: Request, role: str) -> AskResponse | StreamingResponse:
+    query = await _get_request_query(request)
+    stream = request.query_params.get("stream", "false").lower() == "true"
+    output = await _invoke_role_agent(role, query)
+
+    if stream:
+        return StreamingResponse(
+            _build_chunk_stream(output, chunk_size=_read_chunk_size(request)),
+            media_type="application/x-ndjson",
+        )
+    return AskResponse(output=output)
+
+
+async def _chunk_request(request: Request, role: str) -> StreamingResponse:
+    query = await _get_request_query(request)
+    chunk_size = _read_chunk_size(request)
+    output = await _invoke_role_agent(role, query)
+    return StreamingResponse(
+        _build_chunk_stream(output, chunk_size=chunk_size),
+        media_type="application/x-ndjson",
+    )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -340,26 +466,9 @@ def health() -> dict[str, str]:
 @app.post("/ask", response_model=AskResponse)
 async def ask(
     request: Request,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    role: str = Depends(_get_authenticated_role),
 ) -> AskResponse:
-    if not creds or not creds.credentials:
-        raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <token>")
-
-    payload = _decode_jwt(creds.credentials)
-    role = _extract_role(payload)
-
-    agent_executor = _get_agent_executor_or_503(role)
-    query = _enforce_arabic_query(await _extract_query(request))
-    stream = request.query_params.get("stream", "false").lower() == "true"
-    output = await _invoke_agent(agent_executor, query, role=role)
-
-    if stream:
-        chunk_size = _read_chunk_size(request)
-        return StreamingResponse(
-            _build_chunk_stream(output, chunk_size=chunk_size),
-            media_type="application/x-ndjson",
-        )
-    return AskResponse(output=output)
+    return await _answer_request(request, role)
 
 
 @app.post("/ask_without_jwt", response_model=AskResponse)
@@ -367,93 +476,36 @@ async def ask_without_jwt(request: Request) -> AskResponse:
     """
     API endpoint بدون مصادقة JWT.
     """
-    query = _enforce_arabic_query(await _extract_query(request))
-    agent_executor = _get_agent_executor_or_503("default")
-    stream = request.query_params.get("stream", "false").lower() == "true"
-    output = await _invoke_agent(agent_executor, query, role="default")
-    if stream:
-        chunk_size = _read_chunk_size(request)
-        return StreamingResponse(
-            _build_chunk_stream(output, chunk_size=chunk_size),
-            media_type="application/x-ndjson",
-        )
-    return AskResponse(output=output)
+    return await _answer_request(request, "default")
+
+
+
 
 
 @app.post("/ask_chunk")
 async def ask_chunk(
     request: Request,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-):
-    if not creds or not creds.credentials:
-        raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <token>")
-
-    payload = _decode_jwt(creds.credentials)
-    role = _extract_role(payload)
-    query = _enforce_arabic_query(await _extract_query(request))
-    chunk_size = _read_chunk_size(request)
-
-    agent_executor = _get_agent_executor_or_503(role)
-    output = await _invoke_agent(agent_executor, query, role=role)
-
-    return StreamingResponse(
-        _build_chunk_stream(output, chunk_size=chunk_size),
-        media_type="application/x-ndjson",
-    )
+    role: str = Depends(_get_authenticated_role),
+) -> StreamingResponse:
+    return await _chunk_request(request, role)
 
 
 @app.post("/ask_chunk_without_jwt")
-async def ask_chunk_without_jwt(request: Request):
-    query = _enforce_arabic_query(await _extract_query(request))
-    chunk_size = _read_chunk_size(request)
-
-    agent_executor = _get_agent_executor_or_503("default")
-    output = await _invoke_agent(agent_executor, query, role="default")
-
-    return StreamingResponse(
-        _build_chunk_stream(output, chunk_size=chunk_size),
-        media_type="application/x-ndjson",
-    )
+async def ask_chunk_without_jwt(request: Request) -> StreamingResponse:
+    return await _chunk_request(request, "default")
 
 
 @app.post("/ask_live_stream")
 async def ask_live_stream(
     request: Request,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    role: str = Depends(_get_authenticated_role),
 ):
-    if not creds or not creds.credentials:
-        raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <token>")
-
-    payload = _decode_jwt(creds.credentials)
-    role = _extract_role(payload)
-    query = _enforce_arabic_query(await _extract_query(request))
-
-    agent_executor = _get_agent_executor_or_503(role)
-    headers = {
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-    }
-    return StreamingResponse(
-        _build_live_sse_stream(agent_executor, query),
-        media_type="text/event-stream",
-        headers=headers,
-    )
+    query = await _get_request_query(request)
+    return await _create_live_sse_response(role, query)
 
 
 @app.post("/ask_live_stream_without_jwt")
 async def ask_live_stream_without_jwt(request: Request):
-    query = _enforce_arabic_query(await _extract_query(request))
-
-    agent_executor = _get_agent_executor_or_503("default")
-    headers = {
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-    }
-    return StreamingResponse(
-        _build_live_sse_stream(agent_executor, query),
-        media_type="text/event-stream",
-        headers=headers,
-    )
+    query = await _get_request_query(request)
+    return await _create_live_sse_response("default", query)
 
