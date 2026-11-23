@@ -1,0 +1,14 @@
+{
+  "/api": {
+    "target": "http://localhost:5000",
+    "secure": false,
+    "changeOrigin": true,
+    "logLevel": "debug"
+  },
+  "/api/v1": {
+    "target": "http://localhost:8050",
+    "secure": false,
+    "changeOrigin": true,
+    "logLevel": "debug"
+  }
+}

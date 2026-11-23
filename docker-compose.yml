@@ -26,7 +26,7 @@ services:
       - .:/app
     
     # Each worker has its own MAX_CONCURRENT_AGENT_REQUESTS limit.
-    command: uvicorn api:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}
     
     # 8. إعدادات السجلات (Logs) لمنع امتلاء مساحة القرص في السيرفر
     logging:

@@ -10,3 +10,5 @@ fastapi
 uvicorn[standard]
 PyJWT
 langchain-ollama
+sqlglot
+langgraph
