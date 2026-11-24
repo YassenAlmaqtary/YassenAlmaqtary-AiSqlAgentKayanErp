@@ -1,8 +1,10 @@
 import asyncio
 import json
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, AsyncIterator, Callable, Iterator, Optional
 
@@ -32,8 +34,15 @@ class AskResponse(BaseModel):
     output: str
 
 
+@dataclass(frozen=True)
+class AgentContext:
+    role: str
+    company_id: int
+
+
 app = FastAPI(title="SQL Agent API")
 bearer_scheme = HTTPBearer(auto_error=False)
+logger = logging.getLogger(__name__)
 
 
 def _csv_env(name: str, default: str) -> list[str]:
@@ -51,9 +60,21 @@ app.add_middleware(
 
 
 def _get_jwt_settings() -> tuple[str, str]:
-    # HS* -> JWT_SECRET, RS*/ES* -> JWT_PUBLIC_KEY
-    secret = os.getenv("JWT_SECRET", "dev-change-me")
-    algorithm = os.getenv("JWT_ALGORITHM", "HS256")
+    secret = os.getenv("JWT_SECRET", "").strip()
+    algorithm = os.getenv("JWT_ALGORITHM", "HS256").strip()
+    supported_algorithms = {
+        "HS256",
+        "HS384",
+        "HS512",
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+    }
+    if algorithm not in supported_algorithms:
+        raise HTTPException(status_code=500, detail="Unsupported JWT_ALGORITHM.")
     return secret, algorithm
 
 
@@ -70,15 +91,36 @@ def _extract_role(payload: dict[str, Any]) -> str:
             role_val = payload.get(claim)
             break
 
-    if isinstance(role_val, str) and role_val.strip():
-        return role_val.strip()
+    if isinstance(role_val, (str, int)) and not isinstance(role_val, bool):
+        role = str(role_val).strip()
+        if role:
+            return role
     if isinstance(role_val, list) and role_val:
         first = role_val[0]
-        if isinstance(first, str) and first.strip():
-            return first.strip()
+        if isinstance(first, (str, int)) and not isinstance(first, bool):
+            role = str(first).strip()
+            if role:
+                return role
 
-    # Fallback role if JWT does not contain role
-    return os.getenv("DEFAULT_ROLE", "default")
+    raise HTTPException(status_code=403, detail="JWT does not include an authorized role.")
+
+
+def _extract_company_id(payload: dict[str, Any]) -> int:
+    claim = os.getenv("JWT_COMPANY_CLAIM", "company_id").strip() or "company_id"
+    value = payload.get(claim)
+    try:
+        company_id = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="JWT does not include an authorized company.",
+        ) from exc
+    if company_id <= 0:
+        raise HTTPException(
+            status_code=403,
+            detail="JWT does not include an authorized company.",
+        )
+    return company_id
 
 
 @lru_cache(maxsize=1)
@@ -87,24 +129,29 @@ def _get_agent_imported():
     from agent import (
         get_agent_executor_for_role,
         get_agent_executor_for_role_with_provider,
-        _connection_help_text,
     )  # noqa: WPS433 (runtime import)
 
     return (
         get_agent_executor_for_role,
         get_agent_executor_for_role_with_provider,
-        _connection_help_text,
     )
 
 
-def _get_agent_executor_or_503(role: str):
-    get_agent_executor_for_role, _, connection_help_text = _get_agent_imported()
+def _get_agent_executor_or_503(role: str, company_id: int):
+    get_agent_executor_for_role, _ = _get_agent_imported()
     try:
-        return get_agent_executor_for_role(role)
+        return get_agent_executor_for_role(role, company_id)
     except OperationalError as exc:
+        logger.error("Database connection failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=503,
-            detail=f"Database connection failed. {connection_help_text()} | details: {exc}",
+            detail="Database connection failed. Contact the administrator.",
+        ) from exc
+    except ValueError as exc:
+        logger.error("SQL access policy configuration failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Agent configuration is invalid. Contact the administrator.",
         ) from exc
 
 
@@ -146,6 +193,11 @@ def _jwt_signing_key(algorithm: str, fallback_secret: str) -> str:
                 detail="JWT_PUBLIC_KEY is required for asymmetric JWT algorithms.",
             )
         return pub_key.replace("\\n", "\n")
+    if len(fallback_secret.encode("utf-8")) < 32:
+        raise HTTPException(
+            status_code=500,
+            detail="JWT_SECRET must be configured with at least 32 bytes.",
+        )
     return fallback_secret
 
 
@@ -153,13 +205,19 @@ def _decode_jwt(token: str) -> dict[str, Any]:
     secret, algorithm = _get_jwt_settings()
     issuer = os.getenv("JWT_ISSUER", "").strip()
     audience = os.getenv("JWT_AUDIENCE", "").strip()
+    if not issuer or not audience:
+        raise HTTPException(
+            status_code=500,
+            detail="JWT_ISSUER and JWT_AUDIENCE must be configured.",
+        )
     key = _jwt_signing_key(algorithm, secret)
 
     options = {
         "verify_signature": True,
         "verify_exp": True,
-        "verify_aud": bool(audience),
-        "verify_iss": bool(issuer),
+        "verify_aud": True,
+        "verify_iss": True,
+        "require": ["exp", "sub", "iss", "aud"],
     }
     decode_kwargs: dict[str, Any] = {"algorithms": [algorithm], "options": options}
     if issuer:
@@ -250,14 +308,29 @@ def _normalize_output_text(raw: Any) -> str:
     return str(raw)
 
 
-async def _invoke_with_provider(role: str, provider: str, query: str) -> str:
-    _, get_with_provider, _ = _get_agent_imported()
-    fallback_executor = await run_in_threadpool(get_with_provider, role, provider)
+async def _invoke_with_provider(
+    role: str,
+    company_id: int,
+    provider: str,
+    query: str,
+) -> str:
+    _, get_with_provider = _get_agent_imported()
+    fallback_executor = await run_in_threadpool(
+        get_with_provider,
+        role,
+        company_id,
+        provider,
+    )
     result = await run_in_threadpool(fallback_executor.invoke, {"input": query})
     return _normalize_output_text(result.get("output", result))
 
 
-async def _invoke_agent_executor(agent_executor, query: str, role: str) -> str:
+async def _invoke_agent_executor(
+    agent_executor,
+    query: str,
+    role: str,
+    company_id: int,
+) -> str:
     # Run blocking LangChain call in threadpool for better API responsiveness.
     try:
         result = await run_in_threadpool(agent_executor.invoke, {"input": query})
@@ -276,9 +349,17 @@ async def _invoke_agent_executor(agent_executor, query: str, role: str) -> str:
             )
             if can_fallback:
                 try:
-                    return await _invoke_with_provider(role=role, provider=fallback_provider, query=query)
-                except Exception:
-                    # If fallback fails, return the original 413 behavior.
+                    return await _invoke_with_provider(
+                        role=role,
+                        company_id=company_id,
+                        provider=fallback_provider,
+                        query=query,
+                    )
+                except Exception as fallback_exc:
+                    logger.warning(
+                        "LLM fallback failed (%s).",
+                        type(fallback_exc).__name__,
+                    )
                     pass
             raise HTTPException(
                 status_code=413,
@@ -288,27 +369,38 @@ async def _invoke_agent_executor(agent_executor, query: str, role: str) -> str:
                 ),
             ) from exc
         if "Failed to call a function" in message:
+            logger.warning("Model tool-calling failed (%s).", type(exc).__name__)
             raise HTTPException(
                 status_code=502,
-                detail=(
-                    "Model tool-calling failed. Switch model/agent type or retry. "
-                    f"Provider error: {message}"
-                ),
+                detail="Model tool-calling failed. Retry or contact the administrator.",
             ) from exc
-        raise HTTPException(status_code=500, detail=f"Agent execution error: {message}") from exc
+        logger.error("Agent execution failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail="Agent execution failed. Please retry later.",
+        ) from exc
     return _normalize_output_text(result.get("output", result))
 
 
-async def _invoke_role_agent(role: str, query: str) -> str:
+async def _invoke_role_agent(context: AgentContext, query: str) -> str:
     async with _agent_request_slot():
-        agent_executor = _get_agent_executor_or_503(role)
-        return await _invoke_agent_executor(agent_executor, query, role=role)
+        agent_executor = _get_agent_executor_or_503(
+            context.role,
+            context.company_id,
+        )
+        return await _invoke_agent_executor(
+            agent_executor,
+            query,
+            role=context.role,
+            company_id=context.company_id,
+        )
 
 
 async def _build_live_sse_stream(
     agent_executor,
     query: str,
     role: str,
+    company_id: int,
 ) -> AsyncIterator[str]:
     sent_any_chunk = False
     try:
@@ -332,34 +424,61 @@ async def _build_live_sse_stream(
 
         if not sent_any_chunk:
             # Fallback for providers that do not emit token-level stream events.
-            output = await _invoke_agent_executor(agent_executor, query, role=role)
+            output = await _invoke_agent_executor(
+                agent_executor,
+                query,
+                role=role,
+                company_id=company_id,
+            )
             if output:
                 yield _sse_event("chunk", {"chunk": output, "done": False})
 
         yield _sse_event("done", {"chunk": "", "done": True})
     except Exception as exc:
-        yield _sse_event("error", {"error": str(exc), "done": True})
+        logger.error("Live agent stream failed (%s).", type(exc).__name__)
+        yield _sse_event(
+            "error",
+            {"error": "تعذر إكمال الطلب. يرجى المحاولة لاحقاً.", "done": True},
+        )
 
 
 async def _stream_with_agent_slot(
     agent_executor,
     query: str,
     role: str,
+    company_id: int,
     release: Callable[[], None],
 ) -> AsyncIterator[str]:
     try:
-        async for event in _build_live_sse_stream(agent_executor, query, role):
+        async for event in _build_live_sse_stream(
+            agent_executor,
+            query,
+            role,
+            company_id,
+        ):
             yield event
     finally:
         release()
 
 
-async def _create_live_sse_response(role: str, query: str) -> StreamingResponse:
+async def _create_live_sse_response(
+    context: AgentContext,
+    query: str,
+) -> StreamingResponse:
     release = await _reserve_agent_request_slot()
     try:
-        agent_executor = _get_agent_executor_or_503(role)
+        agent_executor = _get_agent_executor_or_503(
+            context.role,
+            context.company_id,
+        )
         return StreamingResponse(
-            _stream_with_agent_slot(agent_executor, query, role, release),
+            _stream_with_agent_slot(
+                agent_executor,
+                query,
+                context.role,
+                context.company_id,
+                release,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -427,18 +546,48 @@ async def _get_request_query(request: Request) -> str:
     return _enforce_arabic_query(await _extract_query(request))
 
 
-async def _get_authenticated_role(
+async def _get_authenticated_context(
     creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-) -> str:
+) -> AgentContext:
     if not creds or not creds.credentials:
         raise HTTPException(status_code=401, detail="Missing Authorization: Bearer <token>")
-    return _extract_role(_decode_jwt(creds.credentials))
+    payload = _decode_jwt(creds.credentials)
+    return AgentContext(
+        role=_extract_role(payload),
+        company_id=_extract_company_id(payload),
+    )
 
 
-async def _answer_request(request: Request, role: str) -> AskResponse | StreamingResponse:
+def _require_insecure_endpoint_enabled() -> None:
+    enabled = os.getenv("ENABLE_INSECURE_ENDPOINTS", "false").strip().lower()
+    if enabled not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=404, detail="Not found.")
+
+
+def _default_agent_context() -> AgentContext:
+    role = os.getenv("DEFAULT_ROLE", "").strip()
+    try:
+        company_id = int(os.getenv("DEFAULT_TENANT_ID", ""))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Development agent context is not configured.",
+        ) from exc
+    if not role or company_id <= 0:
+        raise HTTPException(
+            status_code=503,
+            detail="Development agent context is not configured.",
+        )
+    return AgentContext(role=role, company_id=company_id)
+
+
+async def _answer_request(
+    request: Request,
+    context: AgentContext,
+) -> AskResponse | StreamingResponse:
     query = await _get_request_query(request)
     stream = request.query_params.get("stream", "false").lower() == "true"
-    output = await _invoke_role_agent(role, query)
+    output = await _invoke_role_agent(context, query)
 
     if stream:
         return StreamingResponse(
@@ -448,10 +597,13 @@ async def _answer_request(request: Request, role: str) -> AskResponse | Streamin
     return AskResponse(output=output)
 
 
-async def _chunk_request(request: Request, role: str) -> StreamingResponse:
+async def _chunk_request(
+    request: Request,
+    context: AgentContext,
+) -> StreamingResponse:
     query = await _get_request_query(request)
     chunk_size = _read_chunk_size(request)
-    output = await _invoke_role_agent(role, query)
+    output = await _invoke_role_agent(context, query)
     return StreamingResponse(
         _build_chunk_stream(output, chunk_size=chunk_size),
         media_type="application/x-ndjson",
@@ -466,17 +618,18 @@ def health() -> dict[str, str]:
 @app.post("/ask", response_model=AskResponse)
 async def ask(
     request: Request,
-    role: str = Depends(_get_authenticated_role),
+    context: AgentContext = Depends(_get_authenticated_context),
 ) -> AskResponse:
-    return await _answer_request(request, role)
+    return await _answer_request(request, context)
 
 
 @app.post("/ask_without_jwt", response_model=AskResponse)
 async def ask_without_jwt(request: Request) -> AskResponse:
     """
-    API endpoint بدون مصادقة JWT.
+    Local development endpoint; disabled unless explicitly enabled.
     """
-    return await _answer_request(request, "default")
+    _require_insecure_endpoint_enabled()
+    return await _answer_request(request, _default_agent_context())
 
 
 
@@ -485,27 +638,29 @@ async def ask_without_jwt(request: Request) -> AskResponse:
 @app.post("/ask_chunk")
 async def ask_chunk(
     request: Request,
-    role: str = Depends(_get_authenticated_role),
+    context: AgentContext = Depends(_get_authenticated_context),
 ) -> StreamingResponse:
-    return await _chunk_request(request, role)
+    return await _chunk_request(request, context)
 
 
 @app.post("/ask_chunk_without_jwt")
 async def ask_chunk_without_jwt(request: Request) -> StreamingResponse:
-    return await _chunk_request(request, "default")
+    _require_insecure_endpoint_enabled()
+    return await _chunk_request(request, _default_agent_context())
 
 
 @app.post("/ask_live_stream")
 async def ask_live_stream(
     request: Request,
-    role: str = Depends(_get_authenticated_role),
+    context: AgentContext = Depends(_get_authenticated_context),
 ):
     query = await _get_request_query(request)
-    return await _create_live_sse_response(role, query)
+    return await _create_live_sse_response(context, query)
 
 
 @app.post("/ask_live_stream_without_jwt")
 async def ask_live_stream_without_jwt(request: Request):
+    _require_insecure_endpoint_enabled()
     query = await _get_request_query(request)
-    return await _create_live_sse_response("default", query)
+    return await _create_live_sse_response(_default_agent_context(), query)
 
