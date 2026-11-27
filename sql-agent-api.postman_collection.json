@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "2a13a704-a68f-4e9a-a1ce-2fa88d1ce9a8",
     "name": "SQL Agent API",
-    "description": "Collection for testing SQL Agent API with JWT auth.",
+    "description": "Collection for testing the SQL Agent API, persistent memory, and JWT-protected memory endpoints.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -24,7 +24,7 @@
       "response": []
     },
     {
-      "name": "Ask (No Auth)",
+      "name": "Chat (Stateless)",
       "request": {
         "method": "POST",
         "header": [
@@ -35,22 +35,45 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"query\": \"{{query}}\"\n}"
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"memory_enabled\": false\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
         },
         "url": {
-          "raw": "{{baseUrl}}/ask",
+          "raw": "{{baseUrl}}/api/v1/chat",
           "host": [
             "{{baseUrl}}"
           ],
           "path": [
-            "ask"
+            "api",
+            "v1",
+            "chat"
           ]
         }
       },
       "response": []
     },
     {
-      "name": "Ask (With JWT)",
+      "name": "Chat (With Memory)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 200) {",
+              "  const response = pm.response.json();",
+              "  if (response.session_id) {",
+              "    pm.collectionVariables.set('sessionId', response.session_id);",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ],
       "request": {
         "method": "POST",
         "header": [
@@ -65,15 +88,192 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"query\": \"{{query}}\"\n}"
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"user_id\": \"{{userId}}\",\n  \"session_id\": \"{{sessionId}}\",\n  \"memory_enabled\": true\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
         },
         "url": {
-          "raw": "{{baseUrl}}/ask",
+          "raw": "{{baseUrl}}/api/v1/chat",
           "host": [
             "{{baseUrl}}"
           ],
           "path": [
-            "ask"
+            "api",
+            "v1",
+            "chat"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Chat Stream (With Memory)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Accept",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"user_id\": \"{{userId}}\",\n  \"session_id\": \"{{sessionId}}\",\n  \"memory_enabled\": true\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/chat/stream",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "chat",
+            "stream"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "List Memory Sessions",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/memory/sessions",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "memory",
+            "sessions"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Get Memory Session",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/memory/sessions/{{sessionId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "memory",
+            "sessions",
+            "{{sessionId}}"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Delete Memory Session",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/memory/sessions/{{sessionId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "memory",
+            "sessions",
+            "{{sessionId}}"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Delete My Memory",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/memory/me",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "memory",
+            "me"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Delete User Memory",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "description": "Deletes the selected user only when the token's user ID matches {{userId}}. Prefer Delete My Memory when deleting the authenticated user's data.",
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/memory/{{userId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "memory",
+            "{{userId}}"
           ]
         }
       },
@@ -83,11 +283,21 @@
   "variable": [
     {
       "key": "baseUrl",
-      "value": "http://localhost:8000",
+      "value": "http://localhost:8050",
       "type": "string"
     },
     {
       "key": "token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "userId",
+      "value": "2",
+      "type": "string"
+    },
+    {
+      "key": "sessionId",
       "value": "",
       "type": "string"
     },

@@ -34,7 +34,8 @@ def get_schema_summary(
 ) -> str:
     """Build a compact textual schema summary for the LLM.
 
-    Business-critical tables (sales, invoices, items, customers, purchases)
+    Business-critical tables (including branches, sales, invoices, items,
+    customers, and purchases)
     are prioritised so they are always included for the LLM to see.
     """
     all_tables = table_names if table_names is not None else list_tables(engine)
@@ -42,7 +43,7 @@ def get_schema_summary(
     # Keywords that indicate business-relevant tables for a SQL agent.
     preferred_keywords = (
         "sales", "invoice", "item", "product", "customer",
-        "purchase", "order", "pos", "accounting",
+        "purchase", "order", "pos", "accounting", "branch",
     )
 
     def _is_preferred(name: str) -> bool:

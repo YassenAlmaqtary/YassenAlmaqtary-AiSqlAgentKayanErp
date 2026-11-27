@@ -12,3 +12,5 @@ PyJWT
 langchain-ollama
 sqlglot
 langgraph
+psycopg[binary,pool]>=3.2.0
+langgraph-checkpoint-postgres>=3.2.1,<4.0

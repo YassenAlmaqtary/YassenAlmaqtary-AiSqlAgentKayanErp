@@ -70,3 +70,122 @@ Then restart:
 ```bash
 docker compose up --build
 ```
+
+## Agent memory
+
+The chat API accepts an optional `user_id` and `session_id`. Without a user ID,
+requests remain stateless. Short-term
+conversation context, explicit preferences, and explicitly phrased facts can be
+stored in a PostgreSQL database owned by the agent service, separate from the ERP
+database:
+
+- LangGraph `PostgresSaver` stores a bounded, redacted conversation state for
+  each user/session. Only the latest checkpoint is retained.
+- A separate redacted transcript stores user and assistant messages so clients
+  can list and restore the latest 50 sessions per user. This display history is
+  independent from the bounded turns injected into the agent context.
+- LangGraph `PostgresStore` stores preferences and facts across sessions. It
+  uses hashed user namespaces; retrieval is not semantic/vector search.
+- Questions such as "هل تذكر أين أعمل؟" are answered from saved user memory
+  through a separate workflow path; they never execute SQL. If no relevant
+  memory is available, the agent says it has no saved information.
+- The SQL workflow itself remains stateless: schema, generated SQL, and raw ERP
+  query results are not checkpointed. Consequently, checkpoints do not resume
+  an interrupted SQL workflow.
+
+Before upgrading an existing deployment, stop all old workers and back up the
+memory database; running old and new writers together is not supported. If the
+old memory tables contain data, run the one-time migration **before** starting
+the updated agent:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.memory.yml build sql-agent
+docker compose -f docker-compose.yml -f docker-compose.memory.yml up -d memory-db
+docker compose -f docker-compose.yml -f docker-compose.memory.yml run --rm --no-deps sql-agent python -m app.memory.migrate_legacy
+```
+
+The migration copies existing facts, preferences, and recent conversation turns
+to LangGraph without overwriting existing checkpoints; it can be safely
+repeated. It skips legacy facts or preferences matching sensitive-data filters
+and reports the count. The original tables are not dropped or erased by
+migration; the delete endpoint still removes a user's legacy rows. If migration
+has not run, memory is disabled with an explicit warning rather than silently
+discarding the old data.
+
+```env
+MEMORY_ENABLED=true
+MEMORY_DATABASE_URL=postgresql+psycopg://user:password@memory-db:5432/agent_memory
+MEMORY_CONTEXT_TURNS=6
+MEMORY_AUTO_EXTRACT=true
+JWT_SECRET=<ERP-HS256-signing-secret>
+JWT_ALGORITHM=HS256
+JWT_ISSUER=<ERP-token-issuer>
+JWT_AUDIENCE=<ERP-token-audience>
+```
+
+If `MEMORY_DATABASE_URL` is empty, the agent continues without persistent memory.
+If memory cannot be loaded or saved, chat continues with a `memory_warning` in
+the response, or a `memory_warning` SSE event; clients should display it because
+follow-up questions may be missing context.
+Saving a turn and its extracted facts spans multiple operations; if a warning
+appears, the exchange may have been only partially saved.
+Clients can disable memory per request with `memory_enabled: false`, and can
+delete a user's stored memory with `DELETE /api/v1/memory/{user_id}`. Memory is
+untrusted context for understanding only; it is not a source of table names or
+SQL permissions. The question and up to 8,000 characters of the answer are
+stored; answers may contain ERP data. Common email addresses, long digit
+sequences, bearer tokens and labeled secrets are masked before storage. This
+best-effort masking is not a reliable sensitive-data detector.
+
+Authenticated clients can list the user's latest 50 sessions with
+`GET /api/v1/memory/sessions` and restore one transcript with
+`GET /api/v1/memory/sessions/{session_id}`. Both endpoints derive the owner
+from the verified ERP bearer token; a session belonging to another user is
+returned as not found.
+
+Authenticated users can delete one owned session with
+`DELETE /api/v1/memory/sessions/{session_id}`. This removes its transcript and
+short-term checkpoint but keeps the user's long-term facts and preferences.
+`DELETE /api/v1/memory/me` removes all of the authenticated user's sessions and
+long-term memory.
+
+Memory access and deletion use the ERP's HS256 bearer JWT; the agent does not
+issue tokens. Configure `JWT_SECRET`, `JWT_ISSUER`, and `JWT_AUDIENCE` to match
+the ERP issuer. The signing secret must be at least 32 bytes; keep it private
+and out of source control. The agent checks the signature, issuer, audience and
+expiration. By default, the user ID comes from the
+`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier` claim;
+set `JWT_USER_ID_CLAIM` if the ERP uses another stable unique string claim.
+When `user_id` is supplied, it must match that verified claim.
+
+The existing stateless ERP chat endpoint is not authenticated by this feature;
+protect it separately. Disabling memory in a request does not delete existing
+memory. Reuse the `session_id` returned in the response (or the final SSE event)
+for follow-up questions. Stored context is sent to the configured LLM provider
+when processing follow-ups.
+
+For example, send `{"query": "كم المبيعات؟"}` to
+`POST /api/v1/chat` with `Authorization: Bearer <ERP-token>`, then include the returned `session_id` in subsequent
+requests. Set `"memory_enabled": false` to omit memory for a particular request.
+The current extraction uses simple phrase matching, not comprehensive automatic
+fact discovery. Do not send secrets or sensitive personal information: the
+service cannot reliably detect or remove them.
+
+### Docker Compose
+
+To run a separate PostgreSQL container with a persistent named volume, add
+`MEMORY_POSTGRES_PASSWORD`, `MEMORY_DATABASE_URL`, `JWT_SECRET`, `JWT_ISSUER`,
+and `JWT_AUDIENCE` to
+`.env`. The URL must use
+the same password and the Docker hostname `memory-db`, for example
+`postgresql+psycopg://agent_memory:<url-encoded-password>@memory-db:5432/agent_memory`.
+Use a unique strong password; URL-encode special characters in the URL. Then run:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.memory.yml up --build -d
+```
+
+PostgreSQL is not exposed on a host port. Ordinary `docker compose down` retains
+the named volume; removing volumes deletes the stored memory. Restrict access to
+the Docker host, volume, and backups; PostgreSQL storage is not encrypted by
+this application.

@@ -5,6 +5,10 @@ from typing import Any, TypedDict
 
 class AgentState(TypedDict, total=False):
     question: str
+    user_id: str
+    session_id: str
+    memory_context: str
+    memory_enabled: bool
     schema_summary: str
     intent: str
     sql: str
