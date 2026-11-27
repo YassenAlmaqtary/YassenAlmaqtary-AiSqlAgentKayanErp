@@ -7,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .nodes import (
     analyze_question,
+    answer_memory_question,
     classify_question,
     execute_sql,
     generate_answer,
@@ -25,12 +26,17 @@ def build_sql_agent(llm: BaseChatModel) -> Any:
     def _generate_answer(state: AgentState) -> AgentState:
         return generate_answer(state, llm)
 
+    def _answer_memory_question(state: AgentState) -> AgentState:
+        return answer_memory_question(state, llm)
+
     def _classify_question(state: AgentState) -> AgentState:
         return classify_question(state, llm)
 
     def _route_after_classify(state: AgentState) -> str:
         if state.get("intent") == "ERP":
             return "generate_sql"
+        if state.get("intent") == "MEMORY":
+            return "memory_answer"
         return "scope_answer"
 
     def _route_after_validate(state: AgentState) -> str:
@@ -43,6 +49,7 @@ def build_sql_agent(llm: BaseChatModel) -> Any:
     graph = StateGraph(AgentState)
     graph.add_node("analyze_question", analyze_question)
     graph.add_node("classify_question", _classify_question)
+    graph.add_node("memory_answer", _answer_memory_question)
     graph.add_node("generate_sql", _generate_sql)
     graph.add_node("validate_sql", validate_sql)
     graph.add_node("execute_sql", execute_sql)
@@ -56,6 +63,7 @@ def build_sql_agent(llm: BaseChatModel) -> Any:
         _route_after_classify,
         {
             "generate_sql": "generate_sql",
+            "memory_answer": "memory_answer",
             "scope_answer": "scope_answer",
         },
     )
@@ -71,6 +79,7 @@ def build_sql_agent(llm: BaseChatModel) -> Any:
     )
     graph.add_edge("execute_sql", "generate_answer")
     graph.add_edge("generate_answer", END)
+    graph.add_edge("memory_answer", END)
     graph.add_edge("scope_answer", END)
 
     return graph.compile()

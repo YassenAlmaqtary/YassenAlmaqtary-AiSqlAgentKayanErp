@@ -1,0 +1,26 @@
+services:
+  memory-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agent_memory
+      POSTGRES_USER: agent_memory
+      POSTGRES_PASSWORD: ${MEMORY_POSTGRES_PASSWORD:?Set MEMORY_POSTGRES_PASSWORD in .env}
+    volumes:
+      - agent_memory_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_memory -d agent_memory"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  sql-agent:
+    environment:
+      MEMORY_ENABLED: "true"
+      MEMORY_DATABASE_URL: ${MEMORY_DATABASE_URL:?Set MEMORY_DATABASE_URL in .env}
+    depends_on:
+      memory-db:
+        condition: service_healthy
+
+volumes:
+  agent_memory_data:

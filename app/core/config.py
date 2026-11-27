@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,6 +44,20 @@ class Settings(BaseSettings):
     # SQL safety / execution limits
     sql_query_timeout_seconds: int = Field(default=30, alias="SQL_QUERY_TIMEOUT_SECONDS")
     sql_max_rows: int = Field(default=100, alias="SQL_MAX_ROWS")
+
+    # Agent memory (kept separate from the ERP database)
+    memory_enabled: bool = Field(default=True, alias="MEMORY_ENABLED")
+    memory_database_url: str = Field(default="", alias="MEMORY_DATABASE_URL")
+    memory_context_turns: int = Field(default=6, alias="MEMORY_CONTEXT_TURNS")
+    memory_auto_extract: bool = Field(default=True, alias="MEMORY_AUTO_EXTRACT")
+    jwt_secret: SecretStr = Field(default=SecretStr(""), alias="JWT_SECRET")
+    jwt_algorithm: str = Field(default="HS256", alias="JWT_ALGORITHM")
+    jwt_issuer: str = Field(default="", alias="JWT_ISSUER")
+    jwt_audience: str = Field(default="", alias="JWT_AUDIENCE")
+    jwt_user_id_claim: str = Field(
+        default="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier",
+        alias="JWT_USER_ID_CLAIM",
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env",

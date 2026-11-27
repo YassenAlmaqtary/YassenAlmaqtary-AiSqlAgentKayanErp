@@ -1,0 +1,22 @@
+from app.database import schema
+
+
+def test_branch_tables_are_prioritized_before_schema_limit(monkeypatch) -> None:
+    table_names = [f"A_Table_{index:02d}" for index in range(51)] + ["Branches"]
+    engine = object()
+
+    def fake_list_tables(received_engine):
+        assert received_engine is engine
+        return table_names
+
+    def fake_get_table_columns(received_engine, table_name):
+        assert received_engine is engine
+        assert table_name in table_names
+        return [{"name": "BranchId", "type": "int"}]
+
+    monkeypatch.setattr(schema, "list_tables", fake_list_tables)
+    monkeypatch.setattr(schema, "get_table_columns", fake_get_table_columns)
+
+    summary = schema.get_schema_summary(engine, max_tables=5)
+
+    assert "Table Branches:" in summary

@@ -17,6 +17,7 @@ from .prompts import (
     CLASSIFY_QUESTION_PROMPT,
     GENERATE_ANSWER_PROMPT,
     GENERATE_SQL_PROMPT,
+    MEMORY_ANSWER_PROMPT,
 )
 from .state import AgentState
 
@@ -43,7 +44,7 @@ def _set_progress(state: AgentState, step: str) -> AgentState:
 
 def analyze_question(state: AgentState) -> AgentState:
     """Fetch schema summary and store it in state."""
-    logger.info("[Node: analyze_question] Starting schema discovery for question: %s", state.get("question", "")[:100])
+    logger.info("[Node: analyze_question] Starting schema discovery")
     state = _set_progress(state, "🔍 جاري تحليل السؤال واستدعاء مخطط قاعدة البيانات...")
     engine = get_engine()
     try:
@@ -61,24 +62,55 @@ def classify_question(state: AgentState, llm: BaseChatModel) -> AgentState:
     state = _set_progress(state, "🎯 جاري التحقق من نطاق السؤال...")
     prompt = CLASSIFY_QUESTION_PROMPT.format(
         schema=state.get("schema_summary", ""),
+        memory_context=state.get("memory_context", ""),
         question=state.get("question", ""),
     )
 
     try:
         response = llm.invoke(prompt)
         content = getattr(response, "content", str(response)).strip().upper()
-        intent = "ERP" if content == "ERP" else "OUT_OF_SCOPE"
+        intent = content if content in {"ERP", "MEMORY", "OUT_OF_SCOPE"} else "OUT_OF_SCOPE"
     except Exception as exc:
         logger.error("[Node: classify_question] Classification error: %s", exc)
         intent = "OUT_OF_SCOPE"
 
     if intent == "ERP":
         return {**state, "intent": "ERP", "progress": "✅ السؤال مرتبط بـ ERP"}
+    if intent == "MEMORY":
+        return {**state, "intent": "MEMORY", "progress": "✅ جاري استرجاع الذاكرة"}
     return {
         **state,
         "intent": "OUT_OF_SCOPE",
         "answer": "لا يمكنني المساعدة في هذا السؤال؛ هذا المساعد مخصص للاستعلام عن بيانات ERP فقط.",
         "progress": "⚠️ السؤال خارج نطاق نظام ERP",
+    }
+
+
+def answer_memory_question(state: AgentState, llm: BaseChatModel) -> AgentState:
+    """Answer personal-memory questions only from saved user context."""
+    state = _set_progress(state, "🧠 جاري البحث في الذاكرة المحفوظة...")
+    memory_context = state.get("memory_context", "").strip()
+    if not memory_context:
+        return {
+            **state,
+            "answer": "لا توجد لدي معلومة محفوظة عن ذلك.",
+            "progress": "✅ اكتمل البحث في الذاكرة",
+        }
+
+    prompt = MEMORY_ANSWER_PROMPT.format(
+        question=state.get("question", ""),
+        memory_context=memory_context,
+    )
+    try:
+        response = llm.invoke(prompt)
+        answer = str(getattr(response, "content", response)).strip()
+    except Exception:
+        logger.exception("[Node: answer_memory_question] Memory answer generation failed")
+        answer = "تعذّر استرجاع المعلومة من الذاكرة حالياً."
+    return {
+        **state,
+        "answer": answer or "لا توجد لدي معلومة محفوظة عن ذلك.",
+        "progress": "✅ اكتمل البحث في الذاكرة",
     }
 
 
@@ -88,13 +120,14 @@ def generate_sql(state: AgentState, llm: BaseChatModel) -> AgentState:
     state = _set_progress(state, "📝 جاري توليد أمر SQL بواسطة النموذج اللغوي...")
     prompt = GENERATE_SQL_PROMPT.format(
         schema=state.get("schema_summary", ""),
+        memory_context=state.get("memory_context", ""),
         question=state.get("question", ""),
     )
     try:
         response = llm.invoke(prompt)
         content = getattr(response, "content", str(response))
         sql = _extract_sql(str(content))
-        logger.info("[Node: generate_sql] Generated SQL: %s", sql[:200])
+        logger.info("[Node: generate_sql] Generated SQL")
     except Exception as exc:
         logger.error("[Node: generate_sql] LLM error: %s", exc)
         return {**state, "sql": "", "error": f"LLM error: {exc}", "progress": "❌ فشل في توليد الأمر"}
@@ -107,7 +140,7 @@ def validate_sql(state: AgentState) -> AgentState:
     if not sql:
         logger.warning("[Node: validate_sql] Empty SQL generated")
         return {**state, "validation_error": "Empty SQL generated.", "progress": "❌ الأمر فارغ"}
-    logger.info("[Node: validate_sql] Validating SQL: %s", sql[:200])
+    logger.info("[Node: validate_sql] Validating SQL")
     state = _set_progress(state, "🛡️ جاري التحقق من صحة أمر SQL (읽ة فقط)...")
     try:
         validate_read_only_sql(sql)
@@ -127,7 +160,7 @@ def execute_sql(state: AgentState) -> AgentState:
     """Execute the validated SQL query."""
     sql = (state.get("sql") or "").strip()
     engine = get_engine()
-    logger.info("[Node: execute_sql] Executing SQL: %s", sql[:200])
+    logger.info("[Node: execute_sql] Executing SQL")
     state = _set_progress(state, "💾 جاري تنفيذ أمر SQL على قاعدة البيانات...")
     try:
         result = execute_readonly_query(engine, sql)
@@ -160,12 +193,13 @@ def generate_answer(state: AgentState, llm: BaseChatModel) -> AgentState:
         question=question,
         sql=sql,
         result=result_text,
+        memory_context=state.get("memory_context", ""),
     )
     try:
         response = llm.invoke(prompt)
         content = getattr(response, "content", str(response))
         answer = str(content).strip()
-        logger.info("[Node: generate_answer] Answer generated: %s", answer[:200])
+        logger.info("[Node: generate_answer] Answer generated")
     except Exception as exc:
         answer = f"تعذّر توليد الإجابة: {exc}"
         logger.error("[Node: generate_answer] Answer generation error: %s", exc)
