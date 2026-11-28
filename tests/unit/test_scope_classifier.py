@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.agent.graph import build_sql_agent
-from app.agent.nodes import answer_memory_question, classify_question, generate_sql
+from app.agent.nodes import answer_memory_question, classify_question, generate_answer, generate_sql
 
 
 class FakeLLM:
@@ -96,3 +96,24 @@ def test_elliptical_erp_followup_uses_previous_context() -> None:
     assert result["sql"] == "SELECT TOP 5 Customer_Name FROM Customers"
     assert context in sql_generator.prompt
     assert "customer records" in sql_generator.prompt
+
+
+def test_generate_answer_requests_chat_friendly_plain_text_rows() -> None:
+    llm = FakeLLM("تم العثور على فاتورتين.\n\n1. رقم الفاتورة: 11500")
+    result = generate_answer(
+        {
+            "question": "اعرض الفواتير",
+            "sql": "SELECT TOP 2 Invoice_ID FROM Sales_Invoices_Header",
+            "query_result": {
+                "rows": [{"Invoice_ID": 11500}],
+                "row_count": 1,
+                "truncated": False,
+            },
+        },
+        llm,
+    )
+
+    assert result["answer"].startswith("تم العثور")
+    assert "Never output an ASCII table" in llm.prompt
+    assert "short labeled lines" in llm.prompt
+    assert "narrow chat window" in llm.prompt

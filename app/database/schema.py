@@ -34,27 +34,35 @@ def get_schema_summary(
 ) -> str:
     """Build a compact textual schema summary for the LLM.
 
-    Business-critical tables (including branches, sales, invoices, items,
-    customers, and purchases)
-    are prioritised so they are always included for the LLM to see.
+    High-value ERP tables, including branches and sales representatives, are
+    prioritised before broader sales categories so the schema limit does not
+    hide them.
     """
     all_tables = table_names if table_names is not None else list_tables(engine)
 
     # Keywords that indicate business-relevant tables for a SQL agent.
+    #هذا يشير إلى الجداول ذات الأولوية في قاعدة البيانات
     preferred_keywords = (
         "sales", "invoice", "item", "product", "customer",
         "purchase", "order", "pos", "accounting", "branch",
     )
 
+    #هذا يشير إلى الكلمات المفتاحية للجداول ذات الأولوية العالية في قاعدة البيانات
+    priority_keywords = ("salesmen", "salesman", "salesperson", "salesrepresentative", "salesrep")
+
     def _is_preferred(name: str) -> bool:
         lower = name.lower()
-        return any(kw in lower for kw in preferred_keywords)
+        return any(kw in lower for kw in preferred_keywords) # تحقق مما إذا كان اسم الجدول يحتوي على أي من الكلمات المفتاحية المفضلة
 
-    preferred = sorted([t for t in all_tables if _is_preferred(t)])
-    rest = sorted([t for t in all_tables if not _is_preferred(t)])
+    def _is_priority(name: str) -> bool:
+        lower = name.lower()
+        return "branch" in lower or any(kw in lower for kw in priority_keywords) # تحقق مما إذا كان اسم الجدول يحتوي على أي من الكلمات المفتاحية ذات الأولوية العالية
 
-    # Preferred tables first, then the rest, capped by max_tables.
-    tables = (preferred + rest)[:max_tables]
+    priority = sorted([t for t in all_tables if _is_priority(t)])
+    preferred = sorted([t for t in all_tables if _is_preferred(t) and not _is_priority(t)])
+    rest = sorted([t for t in all_tables if not _is_preferred(t) and not _is_priority(t)])
+
+    tables = (priority + preferred + rest)[:max_tables]
 
     lines: list[str] = []
     for table in tables:

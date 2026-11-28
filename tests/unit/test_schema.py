@@ -20,3 +20,19 @@ def test_branch_tables_are_prioritized_before_schema_limit(monkeypatch) -> None:
     summary = schema.get_schema_summary(engine, max_tables=5)
 
     assert "Table Branches:" in summary
+
+
+def test_salesmen_table_is_prioritized_before_many_sales_tables(monkeypatch) -> None:
+    table_names = [f"Sales_Table_{index:02d}" for index in range(75)] + ["Salesmen"]
+    engine = object()
+
+    monkeypatch.setattr(schema, "list_tables", lambda received_engine: table_names)
+    monkeypatch.setattr(
+        schema,
+        "get_table_columns",
+        lambda received_engine, table_name: [{"name": "Salesman_ID", "type": "int"}],
+    )
+
+    summary = schema.get_schema_summary(engine, max_tables=5)
+
+    assert "Table Salesmen:" in summary
