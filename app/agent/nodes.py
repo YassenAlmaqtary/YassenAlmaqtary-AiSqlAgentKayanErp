@@ -171,6 +171,22 @@ def execute_sql(state: AgentState) -> AgentState:
     return {**state, "query_result": result, "error": "", "progress": "✅ تم تنفيذ الأمر بنجاح"}
 
 
+def _format_count_answer(sql: str, result: dict[str, Any]) -> str | None:
+    """Return a deterministic answer for a single-value COUNT result."""
+    if not re.search(r"\bCOUNT\s*\(", sql, re.IGNORECASE):
+        return None
+    rows = result.get("rows")
+    if not isinstance(rows, list) or len(rows) != 1:
+        return None
+    row = rows[0]
+    if not isinstance(row, dict) or len(row) != 1:
+        return None
+    count = next(iter(row.values()))
+    if isinstance(count, bool) or not isinstance(count, int):
+        return None
+    return f"العدد هو {count:,}."
+
+
 def generate_answer(state: AgentState, llm: BaseChatModel) -> AgentState:
     """Generate a natural-language answer from the query result."""
     question = state.get("question", "")
@@ -184,6 +200,9 @@ def generate_answer(state: AgentState, llm: BaseChatModel) -> AgentState:
 
     logger.info("[Node: generate_answer] Generating final answer from result...")
     state = _set_progress(state, "💬 جاري توليد الإجابة النهائية باللغة العربية...")
+    count_answer = _format_count_answer(sql, result)
+    if count_answer is not None:
+        return {**state, "answer": count_answer, "progress": "✅ اكتملت المعالجة بنجاح"}
     try:
         result_text = json.dumps(result, ensure_ascii=False, default=str)
     except Exception:

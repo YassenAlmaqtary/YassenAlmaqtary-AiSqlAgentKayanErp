@@ -36,3 +36,23 @@ def test_salesmen_table_is_prioritized_before_many_sales_tables(monkeypatch) -> 
     summary = schema.get_schema_summary(engine, max_tables=5)
 
     assert "Table Salesmen:" in summary
+
+
+def test_customer_tables_are_prioritized_before_many_sales_tables(monkeypatch) -> None:
+    table_names = [f"Sales_Table_{index:02d}" for index in range(75)] + [
+        "Customers",
+        "Client_Master",
+    ]
+    engine = object()
+
+    monkeypatch.setattr(schema, "list_tables", lambda received_engine: table_names)
+    monkeypatch.setattr(
+        schema,
+        "get_table_columns",
+        lambda received_engine, table_name: [{"name": "CustomerName", "type": "varchar"}],
+    )
+
+    summary = schema.get_schema_summary(engine, max_tables=5)
+
+    assert "Table Customers:" in summary
+    assert "Table Client_Master:" in summary

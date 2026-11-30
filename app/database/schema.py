@@ -48,7 +48,10 @@ def get_schema_summary(
     )
 
     #هذا يشير إلى الكلمات المفتاحية للجداول ذات الأولوية العالية في قاعدة البيانات
-    priority_keywords = ("salesmen", "salesman", "salesperson", "salesrepresentative", "salesrep")
+    priority_keywords = (
+        "salesmen", "salesman", "salesperson", "salesrepresentative", "salesrep",
+        "customer", "client",
+    )
 
     def _is_preferred(name: str) -> bool:
         lower = name.lower()

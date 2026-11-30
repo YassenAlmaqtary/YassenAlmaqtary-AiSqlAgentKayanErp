@@ -38,6 +38,22 @@ def test_classify_question(answer: str, expected_intent: str) -> None:
         assert "ERP" in result["answer"]
 
 
+def test_customer_count_is_explicitly_in_scope_when_schema_has_customer_table() -> None:
+    llm = FakeLLM("ERP")
+
+    result = classify_question(
+        {
+            "question": "كم عدد العملاء؟",
+            "schema_summary": "Table Customers: Customer_ID, Customer_Name",
+        },
+        llm,
+    )
+
+    assert result["intent"] == "ERP"
+    assert '"كم عدد العملاء؟"' in llm.prompt
+    assert "customer/client table" in llm.prompt
+
+
 def test_memory_recall_answers_from_saved_context_without_running_sql(monkeypatch) -> None:
     import app.agent.graph as graph_module
 
@@ -98,6 +114,22 @@ def test_elliptical_erp_followup_uses_previous_context() -> None:
     assert "customer records" in sql_generator.prompt
 
 
+def test_generate_sql_uses_count_star_for_total_record_counts() -> None:
+    llm = FakeLLM("SELECT COUNT(*) AS CustomerCount FROM Customers")
+
+    result = generate_sql(
+        {
+            "question": "كم عدد العملاء؟",
+            "schema_summary": "Table Customers: Coust_ID",
+        },
+        llm,
+    )
+
+    assert result["sql"] == "SELECT COUNT(*) AS CustomerCount FROM Customers"
+    assert "use COUNT(*) rather than COUNT(column)" in llm.prompt
+    assert "Do not add filters unless the user asks for them" in llm.prompt
+
+
 def test_generate_answer_requests_chat_friendly_plain_text_rows() -> None:
     llm = FakeLLM("تم العثور على فاتورتين.\n\n1. رقم الفاتورة: 11500")
     result = generate_answer(
@@ -117,3 +149,24 @@ def test_generate_answer_requests_chat_friendly_plain_text_rows() -> None:
     assert "Never output an ASCII table" in llm.prompt
     assert "short labeled lines" in llm.prompt
     assert "narrow chat window" in llm.prompt
+    assert "show every row present in the SQL result" in llm.prompt
+    assert "at most 5" not in llm.prompt
+
+
+def test_generate_answer_preserves_database_count_without_llm_rephrasing() -> None:
+    llm = FakeLLM("عدد العملاء هو صفر. العدد: 0")
+    result = generate_answer(
+        {
+            "question": "كم عدد العملاء؟",
+            "sql": "SELECT COUNT(Coust_ID) AS CustomerCount FROM Customers",
+            "query_result": {
+                "rows": [{"CustomerCount": 6}],
+                "row_count": 1,
+                "truncated": False,
+            },
+        },
+        llm,
+    )
+
+    assert result["answer"] == "العدد هو 6."
+    assert llm.prompt == ""
